@@ -9,9 +9,11 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO, StringIO
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import Mock, patch
 
@@ -200,8 +202,88 @@ else:
             "album": {"id": "album1", "name": "Album", "images": []},
         }]}}, {}, 0))
         self.assertEqual(backend.search("one track"), [
-            {"id": "track1", "title": "One track", "subtitle": "Artist — Album"},
+            {"id": "track1", "title": "One track", "subtitle": "Artist · Album"},
         ])
+
+    def test_search_displays_distinct_tracks_before_downloading_and_reuses_cached_covers(self):
+        image = "https://i.scdn.co/image/first"
+        album = {"id": "album1", "name": "  ONE TRACK ", "images": [{"url": image}]}
+        response = (200, {"tracks": {"items": [
+            {"id": "track1", "name": "One track", "artists": [{"name": "Artist"}],
+             "duration_ms": 185999, "album": album},
+            {"id": "duplicate", "album": album},
+            {"id": "track2", "name": "Set", "duration_ms": 3665000,
+             "album": {"id": "album2", "name": "Live", "images": []}},
+        ]}}, {}, 0)
+        self.responses.extend([response, response])
+        real_urlopen = backend.urlopen
+
+        def local_only(request, **kwargs):
+            self.assertTrue(request.full_url.startswith(self.url + "/"))
+            return real_urlopen(request, **kwargs)
+
+        with patch.object(backend, "urlopen", local_only):
+            tracks = backend.search("one track")
+        self.assertEqual(tracks, [
+            {"id": "track1", "title": "One track", "subtitle": "Artist · 3:05",
+             "album_id": "album1", "image_url": image},
+            {"id": "track2", "title": "Set", "subtitle": "1:01:05 · Live"},
+        ])
+
+        expired = self.covers / "expired.webp"
+        expired.write_bytes(b"old")
+        os.utime(expired, (time.time() - backend.COVER_MAX_AGE_SECONDS - 1,) * 2)
+        output = StringIO()
+        with patch.object(backend, "urlopen", return_value=BytesIO(b"art")), redirect_stdout(output):
+            self.assertEqual(backend.main(["covers", "57", json.dumps(tracks[:1])]), 0)
+        event = json.loads(output.getvalue())
+        self.assertEqual(event["generation"], 57)
+        self.assertEqual(event["id"], "track1")
+        self.assertEqual(Path(event["icon"]).read_bytes(), b"art")
+        self.assertFalse(expired.exists())
+        with patch.object(backend, "urlopen", local_only):
+            cached = backend.search("one track")
+        self.assertEqual(cached[0], {
+            "id": "track1", "title": "One track", "subtitle": "Artist · 3:05", "icon": event["icon"],
+        })
+
+    def test_bad_artwork_does_not_hide_other_covers(self):
+        covers = [
+            {"id": name, "album_id": name, "image_url": "https://i.scdn.co/" + name}
+            for name in ("broken", "interrupted", "oversize", "ok")
+        ]
+
+        def download(request, **kwargs):
+            if request.full_url.endswith("/interrupted"):
+                raise IncompleteRead(b"partial image")
+            if request.full_url.endswith("/broken"):
+                raise OSError("download failed")
+            if request.full_url.endswith("/oversize"):
+                return BytesIO(b"x" * (2 * 1024 * 1024 + 1))
+            return BytesIO(b"valid")
+
+        output = StringIO()
+        with patch.object(backend, "urlopen", download), redirect_stdout(output):
+            backend.stream_covers(3, covers)
+        event = json.loads(output.getvalue())
+        self.assertEqual(event["id"], "ok")
+        self.assertEqual(list(self.covers.iterdir()), [Path(event["icon"])])
+
+    def test_launcher_errors_offer_recovery_without_forwarding_api_details(self):
+        for status, recovery in ((401, "spotify_player authenticate"), (403, "allowed"), (503, "Try again")):
+            with self.subTest(status=status):
+                self.responses.append((status, {"error": {"message": "internal details"}}, {}, 0))
+                output = StringIO()
+                with redirect_stderr(output):
+                    self.assertEqual(backend.main(["search", "one track"]), 1)
+                self.assertIn(recovery, json.loads(output.getvalue())["subtitle"])
+                self.assertNotIn("internal details", output.getvalue())
+
+        self.responses.append(self.limited_response("60"))
+        output = StringIO()
+        with redirect_stderr(output):
+            self.assertEqual(backend.main(["search", "one track"]), 1)
+        self.assertRegex(json.loads(output.getvalue())["subtitle"], r"Try again in [1-9]\d* seconds")
 
     def test_expired_token_uses_the_configured_application(self):
         self.authorized_client_id = "personal-application"
@@ -215,7 +297,7 @@ else:
             }]}}, {}, 0),
         ])
         self.assertEqual(backend.search("one track"), [
-            {"id": "track1", "title": "One track", "subtitle": "Artist — Album"},
+            {"id": "track1", "title": "One track", "subtitle": "Artist · Album"},
         ])
         saved_token = json.loads(self.token_path.read_text())
         self.assertEqual(saved_token["access_token"], "renewed-access")
@@ -229,21 +311,15 @@ else:
         self.assertEqual(failure.exception.status, 401)
         self.assertEqual(self.calls, [])
 
-    def test_disappearing_cache_entry_does_not_discard_search_results(self):
-        self.responses.append((200, {"tracks": {"items": [{
-            "id": "track1", "name": "One track", "artists": [{"name": "Artist"}],
-            "album": {"id": "album1", "name": "Album", "images": []},
-        }]}}, {}, 0))
+    def test_disappearing_cache_entry_does_not_abort_cleanup(self):
         vanished = Mock(spec=Path)
-        vanished.is_file.return_value = True
         vanished.stat.side_effect = FileNotFoundError("concurrent cache deletion")
-        original_iterdir = Path.iterdir
-        covers = self.covers
-        def snapshot(path):
-            return iter([vanished]) if path == covers else original_iterdir(path)
-        with patch.object(Path, "iterdir", snapshot):
-            results = backend.search("one track")
-        self.assertEqual(results, [{"id": "track1", "title": "One track", "subtitle": "Artist — Album"}])
+        expired = self.covers / "expired.webp"
+        expired.write_bytes(b"old")
+        os.utime(expired, (time.time() - backend.COVER_MAX_AGE_SECONDS - 1,) * 2)
+        with patch.object(Path, "iterdir", return_value=iter([vanished, expired])):
+            backend.prune_cover_cache()
+        self.assertFalse(expired.exists())
 
     def test_cache_expiration_and_size_limit_preserve_newest_artwork(self):
         old, older, newest = [self.covers / name for name in ("expired.webp", "older.webp", "newest.webp")]
@@ -257,6 +333,32 @@ else:
         self.assertFalse(old.exists())
         self.assertFalse(older.exists())
         self.assertEqual(newest.read_bytes(), b"cover")
+
+    def test_opening_spotify_gives_feedback_then_plays_on_the_new_device(self):
+        self.responses.extend([
+            (200, {"devices": []}, {}, 0),
+            (200, {"devices": [{"id": "desktop", "is_active": True}]}, {}, 0),
+            (204, None, {}, 0),
+        ])
+        with (
+            patch.object(backend, "spotify_desktop_running", return_value=False),
+            patch.object(backend.subprocess, "Popen"),
+            patch.object(backend.time, "sleep"),
+            patch.object(backend, "notify") as notification,
+        ):
+            backend.play("track1")
+        self.assertIn("Opening Spotify", notification.call_args.args[0])
+        method, path, body = self.calls[-1]
+        self.assertEqual((method, path), ("PUT", "/me/player/play?device_id=desktop"))
+        self.assertEqual(json.loads(body), {"uris": ["spotify:track:track1"]})
+
+    def test_unavailable_device_suggests_starting_spotify(self):
+        output = StringIO()
+        with patch.object(backend, "ensure_playback_device", return_value=None), redirect_stderr(output):
+            self.assertEqual(backend.main(["play", "track1"]), 1)
+        message = json.loads(output.getvalue())
+        self.assertIn("Open Spotify", message["subtitle"])
+        self.assertEqual(self.calls, [])
 
     def test_late_device_is_not_played_after_discovery_deadline(self):
         self.responses.append((200, {"devices": [{"id": "late-device", "is_active": True}]}, {}, 0.2))

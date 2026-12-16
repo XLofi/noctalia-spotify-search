@@ -14,8 +14,9 @@ import sys
 import tempfile
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -83,13 +84,49 @@ class SpotifyApiError(RuntimeError):
         self.status = status
 
 
+class PlayerConfigError(SpotifyApiError):
+    pass
+
+
+def failure_message(error: Exception, *, playback: bool) -> tuple[str, str]:
+    if isinstance(error, PlayerConfigError):
+        return "Configure Spotify", "Set client_id in ~/.config/spotify-player/app.toml, then run spotify_player authenticate."
+    if isinstance(error, TimeoutError):
+        return "Spotify timed out", "Check your connection and try again."
+    if isinstance(error, SpotifyApiError):
+        if error.status == 429:
+            return "Spotify rate limit reached", str(error).removeprefix("Spotify rate limit reached. ")
+        if error.status == 401:
+            return "Sign in to Spotify", "Run spotify_player authenticate, then try again."
+        if error.status == 403:
+            if playback:
+                return "Playback unavailable", "Check Spotify Premium and your app’s playback permissions."
+            return "Spotify access denied", "Check that your account is allowed to use this Spotify app."
+        if error.status == 404 and playback:
+            return "No active Spotify device", "Open Spotify or start playback on another device."
+        if error.status == 400 and not playback:
+            return "Spotify couldn’t search for that", "Try a shorter track, artist, or album name."
+        if error.status == 0:
+            return "Can’t reach Spotify", "Check your connection and try again."
+    if isinstance(error, FileNotFoundError) and error.filename in ("pgrep", "gtk-launch"):
+        return "Can’t open Spotify", f"Install {error.filename} or open Spotify on another device."
+    if playback:
+        return "Spotify playback failed", "Check your playback device and try again."
+    return "Spotify search unavailable", "Try again in a moment."
+
+
 def notify(summary: str, body: str) -> None:
-    subprocess.run(
-        ["notify-send", "--app-name=Spotify", summary, body],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        subprocess.run(
+            ["notify-send", "--app-name=Spotify", summary, body],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        # A missing notification service must not prevent playback.
+        pass
 
 
 def display(value: Any) -> str:
@@ -134,12 +171,12 @@ def player_client_id() -> str:
         with PLAYER_CONFIG_PATH.open("rb") as handle:
             config = tomllib.load(handle)
     except (OSError, tomllib.TOMLDecodeError) as error:
-        raise SpotifyApiError(
+        raise PlayerConfigError(
             401, "Could not read Spotify player configuration. Set client_id in ~/.config/spotify-player/app.toml."
         ) from error
     value = config.get("client_id")
     if config.get("client_id_command") is not None or not isinstance(value, str) or not value.strip():
-        raise SpotifyApiError(
+        raise PlayerConfigError(
             401, "Set client_id directly in ~/.config/spotify-player/app.toml, then run spotify_player authenticate."
         )
     return value.strip()
@@ -166,7 +203,8 @@ def refresh_token(token: dict[str, Any], *, deadline: float | None = None) -> di
         with error:
             if error.code == 429:
                 raise rate_limit_error(error) from error
-            raise SpotifyApiError(error.code, "Spotify authorization could not be refreshed.") from error
+            status = 401 if error.code == 400 else error.code
+            raise SpotifyApiError(status, "Spotify authorization could not be refreshed.") from error
     except TimeoutError:
         request_timeout(deadline, 15)
         raise
@@ -223,13 +261,7 @@ def api_request(
         with error:
             if error.code == 429:
                 raise rate_limit_error(error) from error
-            detail = "Spotify rejected the request."
-            try:
-                body = json.load(error)
-                detail = body.get("error", {}).get("message", detail)
-            except (json.JSONDecodeError, AttributeError):
-                pass
-            raise SpotifyApiError(error.code, detail) from error
+            raise SpotifyApiError(error.code, "Spotify rejected the request.") from error
     except TimeoutError:
         request_timeout(deadline, 20)
         raise
@@ -238,21 +270,22 @@ def api_request(
         raise SpotifyApiError(0, f"Could not reach Spotify: {error.reason}") from error
 
 
-def cache_cover(album_id: str, image_url: str) -> str | None:
+def cache_cover(album_id: str, image_url: str, *, download: bool = True) -> str | None:
     if not album_id.isalnum() or not image_url.startswith("https://"):
         return None
-    COVER_CACHE.mkdir(parents=True, exist_ok=True)
     destination = COVER_CACHE / f"{album_id}-{hashlib.sha256(image_url.encode()).hexdigest()[:16]}.webp"
     try:
         os.utime(destination, None)
         return str(destination)
     except FileNotFoundError:
-        pass
+        if not download:
+            return None
     except OSError:
         return None
 
-    request = Request(image_url, headers={"Accept": "image/webp,image/*"})
     try:
+        COVER_CACHE.mkdir(parents=True, exist_ok=True)
+        request = Request(image_url, headers={"Accept": "image/webp,image/*"})
         with urlopen(request, timeout=15) as response:
             content = response.read(2 * 1024 * 1024 + 1)
         if not content or len(content) > 2 * 1024 * 1024:
@@ -260,9 +293,15 @@ def cache_cover(album_id: str, image_url: str) -> str | None:
         with tempfile.NamedTemporaryFile(dir=COVER_CACHE, delete=False) as temporary:
             temporary.write(content)
             temporary_path = Path(temporary.name)
-        temporary_path.replace(destination)
+        try:
+            temporary_path.replace(destination)
+        finally:
+            temporary_path.unlink(missing_ok=True)
         return str(destination)
-    except (HTTPError, URLError, OSError):
+    except HTTPError as error:
+        error.close()
+        return None
+    except (HTTPException, OSError, ValueError):
         return None
 
 
@@ -296,15 +335,41 @@ def prune_cover_cache() -> None:
             pass
 
 
+def stream_covers(generation: int, covers: list[dict[str, str]]) -> None:
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        pending = {
+            executor.submit(cache_cover, item["album_id"], item["image_url"]): item["id"]
+            for item in covers
+        }
+        for future in as_completed(pending):
+            icon = future.result()
+            if icon:
+                print(json.dumps({"generation": generation, "id": pending[future], "icon": icon}), flush=True)
+    prune_cover_cache()
+
+
+def duration_label(milliseconds: Any) -> str:
+    if type(milliseconds) is not int or milliseconds <= 0:
+        return ""
+    minutes, seconds = divmod(milliseconds // 1000, 60)
+    if minutes >= 60:
+        return f"{minutes // 60}:{minutes % 60:02}:{seconds:02}"
+    return f"{minutes}:{seconds:02}"
+
+
 def search(query: str) -> list[dict[str, str]]:
     response = api_request(
         "GET",
         "/search",
         query={"q": query, "type": "track", "limit": "10"},
     )
-    selected_tracks: list[dict[str, Any]] = []
+    tracks = response.get("tracks") if isinstance(response, dict) else None
+    items = tracks.get("items") if isinstance(tracks, dict) else None
+    if not isinstance(items, list):
+        raise SpotifyApiError(502, "Invalid Spotify search response.")
+    results: list[dict[str, str]] = []
     selected_albums: set[str] = set()
-    for track in response.get("tracks", {}).get("items", []):
+    for track in items:
         if not isinstance(track, dict):
             continue
         album = track.get("album")
@@ -318,47 +383,34 @@ def search(query: str) -> list[dict[str, str]]:
             or album_id in selected_albums
         ):
             continue
-        selected_tracks.append(track)
         selected_albums.add(album_id)
-        if len(selected_tracks) == 10:
-            break
-
-    covers: dict[str, tuple[str, str]] = {}
-    for track in selected_tracks:
-        album = track["album"]
-        album_id = album["id"]
-        images = album.get("images") or []
-        if images:
-            image_url = images[0].get("url")
-            if isinstance(image_url, str):
-                covers[album_id] = (album_id, image_url)
-
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        cover_paths = dict(
-            zip(covers, executor.map(lambda pair: cache_cover(*pair), covers.values()))
-        )
-
-    results: list[dict[str, str]] = []
-    for track in selected_tracks:
-        album = track["album"]
-        album_id = album["id"]
+        title = display(track.get("name") or "Unknown track")
         artists = ", ".join(
-            display(artist.get("name", ""))
-            for artist in track.get("artists", [])
+            display(artist["name"])
+            for artist in track.get("artists") or []
             if isinstance(artist, dict) and artist.get("name")
         )
+        name = display(album.get("name") or "")
+        if name.casefold() == title.casefold():
+            name = ""
+        parts = (artists, duration_label(track.get("duration_ms")), name)
         result = {
-            "id": track["id"],
-            "title": display(track.get("name", "Unknown track")),
-            "subtitle": " — ".join(
-                part for part in (artists, display(album.get("name", ""))) if part
-            ),
+            "id": track_id,
+            "title": title,
+            "subtitle": " · ".join(part for part in parts if part),
         }
-        cover_path = cover_paths.get(album_id)
-        if cover_path:
-            result["icon"] = cover_path
+        images = album.get("images")
+        if isinstance(images, list) and images and isinstance(images[0], dict):
+            image_url = images[0].get("url")
+            if isinstance(image_url, str) and image_url.startswith("https://") and album_id.isalnum():
+                icon = cache_cover(album_id, image_url, download=False)
+                if icon:
+                    result["icon"] = icon
+                else:
+                    result.update(album_id=album_id, image_url=image_url)
         results.append(result)
-    prune_cover_cache()
+        if len(results) == 10:
+            break
     return results
 
 
@@ -396,6 +448,9 @@ def ensure_playback_device() -> str | None:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            notify("Opening Spotify…", "Playback will start when Spotify connects.")
+        else:
+            notify("Waiting for Spotify…", "Looking for a playback device.")
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -431,13 +486,17 @@ def main(arguments: list[str]) -> int:
         if len(arguments) == 2 and arguments[0] == "search":
             print(json.dumps(search(arguments[1]), ensure_ascii=False))
             return 0
+        if len(arguments) == 3 and arguments[0] == "covers":
+            stream_covers(int(arguments[1]), json.loads(arguments[2]))
+            return 0
         if len(arguments) == 2 and arguments[0] == "play":
             play(arguments[1])
             return 0
-    except (SpotifyApiError, OSError, json.JSONDecodeError) as error:
-        print(str(error), file=sys.stderr)
+    except (SpotifyApiError, OSError, ValueError) as error:
+        title, subtitle = failure_message(error, playback=arguments[0] == "play")
+        print(json.dumps({"title": title, "subtitle": subtitle}), file=sys.stderr)
         return 1
-    print("Usage: spotify_backend.py {search QUERY|play TRACK_ID}", file=sys.stderr)
+    print("Usage: spotify_backend.py {search QUERY|covers GENERATION JSON|play TRACK_ID}", file=sys.stderr)
     return 2
 
 

@@ -2,6 +2,13 @@
 
 Search Spotify tracks from the Noctalia launcher, view cached album artwork, and start a selected track on an available Spotify playback device.
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="screenshot-light.png">
+  <img src="screenshot.png" width="560" alt="Spotify tracks with cover art, artists and durations in Noctalia">
+</picture>
+
+[Dark theme](screenshot.png) · [Light theme](screenshot-light.png) · [Watch a track search](demo.gif) (sample results)
+
 ## Plugin
 
 | Field | Value |
@@ -16,7 +23,7 @@ Install these commands on `PATH`:
 
 - `python3` (3.11 or newer) — runs the bundled Spotify Web API helper and reads TOML configuration.
 - `spotify_player` — authenticates Spotify before the plugin can use its token cache. Run `spotify_player authenticate` once.
-- `notify-send` — reports playback failures.
+- `notify-send` — shows when the plugin is opening Spotify or waiting for a device.
 - `pgrep` — detects whether the Spotify desktop client is running.
 - `gtk-launch` — starts `com.spotify.Client` when no playback device is available.
 
@@ -25,12 +32,14 @@ An authenticated Spotify account and an active Spotify playback device are requi
 ## Usage
 
 1. Run `spotify_player authenticate` once to authenticate Spotify.
-2. Open the Noctalia launcher and type `/sp ` followed by a track, artist, or album, for example `/sp daft punk`.
-3. Select a track to start playback. The plugin uses the active device first, then a computer device, then another available device. If no device exists, it starts the Spotify desktop client. Device discovery shares a 30-second deadline across authentication, polling, and network waits.
+2. Open the Noctalia launcher and type `/sp ` followed by a track, artist, or album. Select the empty-query hint to try `/sp daft punk`.
+3. Select a track as soon as it appears. Each row shows the artist, duration, and album when available, omitting an album that repeats the track title. Cached covers appear immediately; missing covers fill in as they arrive, without changing the order or delaying playback.
 
-The provider searches immediately when the query changes, without an added typing delay. It shows a hint for an empty query, displays a loading row while searching, and reports unavailable authentication, search, and playback failures in the launcher or a desktop notification. Spotify can still rate-limit a personal application; the helper respects its cooldown rather than automatically retrying.
+The launcher waits for a 180 ms pause between edits before searching. A loading row appears only if the search is still running after 150 ms. Search and artwork updates from earlier queries are ignored. If a search fails, the launcher suggests a next step, such as signing in again or waiting out Spotify’s rate limit.
 
-Search helpers have a 100-second process timeout to accommodate token refresh and uncached artwork downloads; playback helpers have a 75-second process timeout covering device discovery and the final playback request. A timeout is reported explicitly rather than as an empty search or a generic playback failure.
+Playback uses the active device first, then a computer, then another available device. If none is available, a notification tells you when the plugin opens the Spotify desktop client or waits for it to connect. Device discovery shares a 30-second deadline across authentication, polling, and network waits. Playback failures appear in a Noctalia notification.
+
+Search times out after 40 seconds, including token refresh. Playback times out after 60 seconds, including device discovery and the final playback request. If artwork fails, the track stays playable with a Spotify icon.
 
 ## Notes
 
@@ -57,9 +66,9 @@ This avoids sharing ncspot's application quota, but does not remove Spotify's ow
 
 ### Cache and processes
 
-- Search returns at most 10 tracks from distinct albums. Uncached album artwork is stored in `${XDG_CACHE_HOME:-~/.cache}/noctalia-spotify/covers/` as a hashed WebP filename. Individual downloads are limited to 2 MiB; entries older than 30 days are removed and the cache is capped at 100 MiB.
+- Search returns at most 10 tracks from distinct albums. Uncached album artwork is stored in `${XDG_CACHE_HOME:-~/.cache}/noctalia-spotify/covers/` as a hashed WebP filename. Individual downloads are limited to 2 MiB. After each batch of downloads, the helper removes entries unused for more than 30 days and trims the cache to 100 MiB.
 - Cover cleanup tolerates entries removed by another search process. A disappearing cached cover is downloaded again rather than recreated as an empty image.
-- The launcher asynchronously runs `python3 spotify_backend.py search <query>` and `python3 spotify_backend.py play <track-id>`. The helper may run `notify-send`, `pgrep -x spotify`, and `gtk-launch com.spotify.Client` as described above.
+- The launcher asynchronously runs `python3 spotify_backend.py search <query>`, `python3 spotify_backend.py covers <generation> <json>` for missing artwork, and `python3 spotify_backend.py play <track-id>`. The helper may run `notify-send`, `pgrep -x spotify`, and `gtk-launch com.spotify.Client` as described above.
 - The configured Spotify Client ID identifies the application; it is not an account credential. The helper has no built-in shared application ID. Access and refresh tokens remain only in the local token cache.
 
 ## Release notes

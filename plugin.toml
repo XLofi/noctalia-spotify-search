@@ -15,4 +15,4 @@ entry = "launcher.luau"
 prefix = "sp"
 glyph = "brand-spotify"
 include_in_global_search = false
-debounce_ms = 0
+debounce_ms = 180
